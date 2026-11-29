@@ -2,14 +2,120 @@ from calibration import V_K
 from calibration import V_K_prime
 import numpy as np
 from calibration import load_c_values
+import global_parameters
 
 try:
     from _optimization_cpp import coordinate_descent as _native_coordinate_descent
 except ImportError:
     _native_coordinate_descent = None
 
+def sigma_hat_endpoints(sigs, nus):
+    """Return the PDF's boundary-curvature sigma-hat coordinates."""
+    sigs = np.asarray(sigs, dtype=float)
+    nus = np.asarray(nus, dtype=float)
+    alpha = global_parameters.alpha
+    s = global_parameters.s
+    A = alpha**2 * s ** (2 * alpha - 2)
+    B = alpha * s ** (alpha - 2) * (s - alpha + 1)
+    denominators = np.asarray([
+        A + B * sigs[0],
+        A + B * sigs[-1],
+    ])
+    if np.any(denominators <= 0):
+        raise ValueError("Endpoint sigma is outside the convexity domain")
+    return np.asarray([
+        nus[0] * sigs[0] / np.sqrt(denominators[0]),
+        nus[-1] * sigs[-1] / np.sqrt(denominators[1]),
+    ])
+
+
+def sigma_coordinates(sigs, nus):
+    """Return sigmas with only the two tail entries converted to sigma-hat."""
+    sigmas = np.asarray(sigs, dtype=float).copy()
+    sigmas[[0, -1]] = sigma_hat_endpoints(sigmas, nus)
+    return sigmas
+
+
+def left_sigma_hat_lower_bound(nus, c_vals):
+    """Return the PDF lower bound preventing a positive left-tail slope."""
+    Kmin = float(nus[0])
+    time_value = float(c_vals[0][0, 0])
+    v = time_value / Kmin
+    alpha = global_parameters.alpha
+    s = global_parameters.s
+    factor = (1.0 - v) * (1.0 - v * (alpha - 1.0) / s)
+    if not (0.0 < v < 1.0 and factor > 0.0):
+        return np.inf
+    return Kmin * v / np.sqrt(factor)
+
+
 def objective(sigs, nus):
-    return np.sum(np.diff(sigs)**2)
+    return np.sum(np.diff(sigma_coordinates(sigs, nus))**2)
+
+
+def _diagnose_market_constraints(S0, sigs_nus_compiled, bid_ask_compiled):
+    """Print detailed diagnostics for initial market-constraint failures."""
+    print("Initial market-constraint diagnostics:")
+    for maturity, ((sigs, nus), bid_ask) in enumerate(
+        zip(sigs_nus_compiled, bid_ask_compiled), start=1
+    ):
+        try:
+            c_vals = load_c_values(S0, sigs, nus)
+            model_values = V_K(
+                S0,
+                sigs,
+                nus,
+                c_vals[0],
+                c_vals[1],
+                bid_ask[:, 0],
+                type="C",
+            )
+            lower = bid_ask[:, 1]
+            upper = bid_ask[:, 2]
+            below = model_values < lower
+            above = model_values > upper
+            nonfinite = ~np.isfinite(model_values)
+            invalid = below | above | nonfinite
+
+            print(
+                f"  Maturity {maturity}: "
+                f"K range=[{nus[0]:.8g}, {nus[-1]:.8g}], "
+                f"sigma range=[{np.min(sigs):.8g}, {np.max(sigs):.8g}], "
+                f"invalid points={np.count_nonzero(invalid)}/{len(model_values)}"
+            )
+            print(
+                f"    tails: V(Kmin)={c_vals[0][0, 0]:.8g}, "
+                f"V(Kbar)={c_vals[1][-1, 0]:.8g}, "
+                f"finite model={np.all(np.isfinite(model_values))}"
+            )
+
+            if np.any(invalid):
+                violation = np.maximum(lower - model_values, model_values - upper)
+                violation[nonfinite] = np.inf
+                worst = np.argsort(np.where(np.isfinite(violation), violation, np.inf))[::-1]
+                printed = 0
+                for row in worst:
+                    if not invalid[row]:
+                        continue
+                    direction = "nonfinite"
+                    if below[row]:
+                        direction = "below bid"
+                    elif above[row]:
+                        direction = "above ask"
+                    print(
+                        f"    {direction}: K={bid_ask[row, 0]:.8g}, "
+                        f"model={model_values[row]:.8g}, "
+                        f"bid={lower[row]:.8g}, ask={upper[row]:.8g}, "
+                        f"difference={violation[row]:.8g}"
+                    )
+                    printed += 1
+                    if printed == 10:
+                        break
+        except Exception as diagnostic_error:
+            print(
+                f"  Maturity {maturity}: diagnostic evaluation failed: "
+                f"{diagnostic_error}"
+            )
 
 
 def coordinate_descent(
@@ -26,16 +132,24 @@ def coordinate_descent(
             "The native CCD optimizer is unavailable. Build the "
             "_optimization_cpp extension before running coordinate_descent."
         )
-    return [
-        (np.asarray(sigs, dtype=float), np.asarray(nus, dtype=float))
-        for sigs, nus in _native_coordinate_descent(
+    try:
+        native_result = _native_coordinate_descent(
             S0,
             sigs_nus_compiled,
             bid_ask_compiled,
             num_iterations=num_iterations,
             num_indices=num_indices,
             num_strikes=num_strikes,
+            alpha=global_parameters.alpha,
+            s=global_parameters.s,
         )
+    except ValueError:
+        _diagnose_market_constraints(S0, sigs_nus_compiled, bid_ask_compiled)
+        raise
+
+    return [
+        (np.asarray(sigs, dtype=float), np.asarray(nus, dtype=float))
+        for sigs, nus in native_result
     ]
 
 
@@ -62,12 +176,12 @@ def add_nus_uniform(sigs, nus, max_num=1000):
     """Bisect the widest intervals until the knot count reaches ``max_num``.
 
     Curves use one sigma per knot, with the final sigma representing the
-    right-hand tail, so ``sigs`` and ``nus`` have equal lengths.
+    right-hand tail, so ``sigs`` has one more entry than ``nus``.
     """
     sigs = np.asarray(sigs, dtype=float).copy()
     nus = np.asarray(nus, dtype=float).copy()
-    if nus.size != sigs.size:
-        raise ValueError("sigs and nus must have equal lengths")
+    if sigs.size != nus.size + 1:
+        raise ValueError("sigs must have exactly one more entry than nus")
 
     while sigs.size < max_num:
         interval = int(np.argmax(np.diff(nus)))
@@ -105,10 +219,23 @@ def check_monotonicity(
     test_c_vals,
     index,
     num_strikes=200,
-    kbar=None,
 ):
-    if kbar is None:
-        kbar = max(float(nus[-1]) for _, nus in sigs_nus_compiled)
+    # The tail constraints must be checked at both domain endpoints.  The
+    # first coefficient of the first left-tail entry and the first
+    # coefficient of the last right-tail entry are the time values at Kmin
+    # and Kbar, respectively.
+    def tail_time_values(c_vals):
+        c_vals_left, c_vals_right = c_vals
+        return np.asarray([
+            c_vals_left[0, 0],
+            c_vals_right[-1, 0],
+        ])
+
+    candidate_sigma_hat = sigma_hat_endpoints(test_sigs, test_nus)
+    if candidate_sigma_hat[0] < left_sigma_hat_lower_bound(
+        test_nus, test_c_vals
+    ):
+        return False, None
 
     candidate_lower_bound = None
     if len(sigs_nus_compiled) > 1:
@@ -123,29 +250,16 @@ def check_monotonicity(
 
     if index > 0:
         previous_sigs, previous_nus = sigs_nus_compiled[index - 1]
-        previous_kbar_value = V_K(
-            S0,
-            previous_sigs,
-            previous_nus,
-            c_vals_compiled[index - 1][0],
-            c_vals_compiled[index - 1][1],
-            np.asarray([kbar]),
-            type="C",
-        )[0]
-        candidate_kbar_value = V_K(
-            S0,
-            test_sigs,
-            test_nus,
-            test_c_vals[0],
-            test_c_vals[1],
-            np.asarray([kbar]),
-            type="C",
-        )[0]
+        previous_tail_values = tail_time_values(c_vals_compiled[index - 1])
+        candidate_tail_values = tail_time_values(test_c_vals)
         if (
-            not np.isfinite(previous_kbar_value)
-            or not np.isfinite(candidate_kbar_value)
-            or previous_kbar_value > candidate_kbar_value
-            or previous_sigs[-1] > test_sigs[-1]
+            not np.all(np.isfinite(previous_tail_values))
+            or not np.all(np.isfinite(candidate_tail_values))
+            or np.any(previous_tail_values > candidate_tail_values)
+            or np.any(
+                sigma_hat_endpoints(previous_sigs, previous_nus)
+                > sigma_hat_endpoints(test_sigs, test_nus)
+            )
         ):
             return False, candidate_lower_bound
         previous_values = V_K(
@@ -162,29 +276,16 @@ def check_monotonicity(
 
     if index < len(sigs_nus_compiled) - 1:
         next_sigs, next_nus = sigs_nus_compiled[index + 1]
-        next_kbar_value = V_K(
-            S0,
-            next_sigs,
-            next_nus,
-            c_vals_compiled[index + 1][0],
-            c_vals_compiled[index + 1][1],
-            np.asarray([kbar]),
-            type="C",
-        )[0]
-        candidate_kbar_value = V_K(
-            S0,
-            test_sigs,
-            test_nus,
-            test_c_vals[0],
-            test_c_vals[1],
-            np.asarray([kbar]),
-            type="C",
-        )[0]
+        next_tail_values = tail_time_values(c_vals_compiled[index + 1])
+        candidate_tail_values = tail_time_values(test_c_vals)
         if (
-            not np.isfinite(candidate_kbar_value)
-            or not np.isfinite(next_kbar_value)
-            or candidate_kbar_value > next_kbar_value
-            or test_sigs[-1] > next_sigs[-1]
+            not np.all(np.isfinite(candidate_tail_values))
+            or not np.all(np.isfinite(next_tail_values))
+            or np.any(candidate_tail_values > next_tail_values)
+            or np.any(
+                sigma_hat_endpoints(test_sigs, test_nus)
+                > sigma_hat_endpoints(next_sigs, next_nus)
+            )
         ):
             return False, candidate_lower_bound
         next_lower_bound = lower_bounds_compiled[index + 1]
@@ -268,7 +369,6 @@ def run_optimizer(
     )
 
     final_check_num_strikes = 10000
-    kbar = max(float(nus[-1]) for _, nus in sigs_nus_compiled)
     c_vals_compiled, final_lower_bounds = prepare_curve_data(
         S0, sigs_nus_compiled, final_check_num_strikes
     )
@@ -283,7 +383,6 @@ def run_optimizer(
             c_vals,
             index,
             num_strikes=final_check_num_strikes,
-            kbar=kbar,
         )
         for index, ((sigs, nus), c_vals) in enumerate(
             zip(sigs_nus_compiled, c_vals_compiled)

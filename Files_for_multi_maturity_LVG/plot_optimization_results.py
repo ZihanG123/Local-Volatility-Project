@@ -8,6 +8,7 @@ from matplotlib import pyplot as plt
 from matplotlib.ticker import PercentFormatter
 from plot_colors import maturity_colors
 from calibration import V_K, load_c_values
+from optimization import sigma_hat_endpoints
 
 
 def plot_objective_histograms(objectives):
@@ -115,30 +116,65 @@ def _concatenate_json_arrays(dataframe, column):
 def _plot_sigs_nus(ax, curves, title, colors=None):
     if colors is None:
         colors = maturity_colors(len(curves))
-    # The last sigma is the constant value on the infinite right-tail
-    # interval. Use the largest finite knot as the visualization cutoff.
-    plot_right = max(
-        float(np.asarray(curve["nus"], dtype=float)[-1])
-        for curve in curves
-    )
+    # The tails are infinite, so truncate the displayed domain at Kbar + 500.
+    # All curves normally share Kbar; using the largest one also handles files
+    # containing curves with slightly different finite strike domains.
+    plot_left = 1.0
+    plot_right = max(float(np.asarray(curve["nus"], dtype=float)[-1]) for curve in curves) + 500.0
     for maturity, curve in enumerate(curves, start=1):
         sigs = np.asarray(curve["sigs"], dtype=float)
         nus = np.asarray(curve["nus"], dtype=float)
-        if sigs.ndim != 1 or nus.ndim != 1 or nus.size != sigs.size:
+        if sigs.ndim != 1 or nus.ndim != 1 or sigs.size != nus.size + 1:
             raise ValueError(
                 "Each sigs/nus curve must contain one-dimensional arrays with "
-                "equal lengths"
+                "exactly one more sigma than nu"
             )
-        if sigs.size == 0 or np.any(np.diff(nus) < 0):
+        if sigs.size < 2 or np.any(np.diff(nus) < 0):
             raise ValueError("Each curve must contain sorted, non-empty nus")
 
-        # sigma[i] applies on [nus[i], nus[i + 1]) and sigma[-1] applies
-        # from nus[-1] through the finite plotting cutoff.
-        interval_ends = np.append(nus, max(plot_right, nus[-1]))
-        interval_values = np.append(sigs, sigs[-1])
+        # There are two tail sigmas plus one sigma for each finite interval:
+        #   sigs[0]       : K < nus[0]       (left tail)
+        #   sigs[1:-1]    : nus[i]..nus[i+1] (finite intervals)
+        #   sigs[-1]      : K > nus[-1]      (right tail)
+        # Plot sigma-hat at the two endpoints so the tail values are in the
+        # same coordinates used by the optimization monotonicity checks.
+        left_sigma_hat, right_sigma_hat = sigma_hat_endpoints(sigs, nus)
+        if plot_left < nus[0]:
+            # Start in the left tail, then switch to the first finite
+            # interval at Kmin.
+            interval_ends = [plot_left, float(nus[0])]
+            interval_values = [float(left_sigma_hat), float(sigs[1])]
+            first_interval = 0
+        else:
+            # Start inside the finite domain (or at its right endpoint).
+            first_interval = min(
+                max(np.searchsorted(nus, plot_left, side="right") - 1, 0),
+                nus.size - 2,
+            )
+            interval_ends = [plot_left]
+            interval_values = [float(sigs[first_interval + 1])]
+
+        # At each finite knot, the post-step value becomes the next interval's
+        # sigma.  At Kbar, it becomes the right-tail sigma-hat.
+        for interval_index in range(first_interval, nus.size - 1):
+            right_endpoint = float(nus[interval_index + 1])
+            if right_endpoint <= interval_ends[-1]:
+                continue
+            interval_ends.append(right_endpoint)
+            next_value = (
+                right_sigma_hat
+                if interval_index == nus.size - 2
+                else sigs[interval_index + 2]
+            )
+            interval_values.append(float(next_value))
+
+        if interval_ends[-1] < plot_right:
+            interval_ends.append(plot_right)
+            interval_values.append(float(right_sigma_hat))
+
         ax.step(
-            interval_ends,
-            interval_values,
+            np.asarray(interval_ends),
+            np.asarray(interval_values),
             where="post",
             linewidth=1.4,
             color=colors[maturity - 1],
@@ -146,8 +182,9 @@ def _plot_sigs_nus(ax, curves, title, colors=None):
         )
 
     ax.set_title(title)
-    ax.set_xlabel(r"$\nu$")
-    ax.set_ylabel(r"$\sigma$")
+    ax.set_xlabel(r"Strike / knot $K$")
+    ax.set_ylabel(r"Piecewise volatility / endpoint $\hat{\sigma}$")
+    ax.set_xlim(plot_left, plot_right)
     ax.grid(True, alpha=0.25, linewidth=0.6)
     ax.margins(x=0.02, y=0.08)
     ax.spines[["top", "right"]].set_visible(False)
@@ -161,7 +198,14 @@ def _curve_values(spot, curves, strikes):
     # Intrinsic value is identical across maturities, so V differences equal C
     # differences without subtracting large intrinsic values in the tails.
     return np.asarray([
-        V_K(spot, sigs, nus, *load_c_values(spot, sigs, nus), strikes, type="V")
+        V_K(
+            spot,
+            sigs,
+            nus,
+            *load_c_values(spot, sigs, nus),
+            strikes,
+            type="V",
+        )
         for sigs, nus in curves
     ])
 
@@ -203,8 +247,13 @@ def plot_sampled_maturity_gaps(dataframe, sample_count=20, seed=None, num_strike
     figures = []
     for _, row in sampled.iterrows():
         before, after = [
-            [(np.asarray(curve["sigs"], dtype=float), np.asarray(curve["nus"], dtype=float))
-             for curve in json.loads(row[column])]
+            [
+                (
+                    np.asarray(curve["sigs"], dtype=float),
+                    np.asarray(curve["nus"], dtype=float),
+                )
+                for curve in json.loads(row[column])
+            ]
             for column in ("initial_sigs_nus_compiled", "sigs_nus_compiled")
         ]
         exdates = json.loads(row["exdates"])

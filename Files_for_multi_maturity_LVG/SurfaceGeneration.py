@@ -7,7 +7,7 @@ import pandas as pd
 
 import matplotlib.pyplot as plt
 from scipy.optimize import minimize_scalar
-from calibration import V_K, V_K_prime, load_c_values
+from calibration import V_K, V_K_prime, V_K_double_prime, load_c_values
 
 try:
     go = importlib.import_module("plotly.graph_objects")
@@ -20,8 +20,10 @@ def find_min_C2K(S0, sigs_nus_compiled):
         sigs = np.asarray(sigs, dtype=float)
         nus = np.asarray(nus, dtype=float)
         c_v1, c_v2 = load_c_values(S0, sigs, nus)
-        values = V_K(S0, sigs, nus, c_v1, c_v2, nus, type="V")
-        minima.append(min(np.min(values[:-1] / sigs), np.min(values[1:] / sigs)))
+        curvature = V_K_double_prime(
+            S0, sigs, nus, c_v1, c_v2, nus, type="V"
+        )
+        minima.append(np.nanmin(curvature))
 
     return np.asarray(minima, dtype=float)
 
@@ -35,13 +37,9 @@ def evaluate_curves(S0, curves, strikes, coefficients=None):
         raise ValueError("coefficients and curves must have equal lengths")
 
     prices, first_derivatives, second_derivatives = [], [], []
-    intrinsic = np.maximum(S0 - strikes, 0)
     for (sigs, nus), curve_coefficients in zip(curves, coefficients):
         price = V_K(
             S0, sigs, nus, *curve_coefficients, strikes, type="C"
-        )
-        sigma_indices = np.clip(
-            np.searchsorted(nus, strikes, side="right") - 1, 0, len(sigs) - 1,
         )
         prices.append(price)
         first_derivatives.append(
@@ -49,7 +47,11 @@ def evaluate_curves(S0, curves, strikes, coefficients=None):
                 S0, sigs, nus, *curve_coefficients, strikes, type="C"
             )
         )
-        second_derivatives.append((price - intrinsic) / np.asarray(sigs)[sigma_indices]**2)
+        second_derivatives.append(
+            V_K_double_prime(
+                S0, sigs, nus, *curve_coefficients, strikes, type="C"
+            )
+        )
     return tuple(np.asarray(values) for values in
                  (prices, first_derivatives, second_derivatives))
 
@@ -254,6 +256,137 @@ def _optimized_interpolation_N(
     return np.ceil(np.maximum(4.0, required_N)).astype(int)
 
 
+def _pdf_safe_degree_bound(S0, sigs_nus_compiled, days_to_expiry):
+    """Compute the sufficient infinite-tail degree bound from PDF equation (21).
+
+    The common finite point ``B0`` is taken
+    to be the largest terminal knot, so every curve is evaluated there using
+    its calibrated infinite right tail when necessary.
+    """
+    maturity_count = len(sigs_nus_compiled)
+    if maturity_count < 2:
+        empty = np.empty(0, dtype=float)
+        return empty, empty, empty
+
+    days_to_expiry = np.asarray(days_to_expiry, dtype=float)
+    dT = np.diff(days_to_expiry)
+    B0 = max(float(nus[-1]) for _, nus in sigs_nus_compiled)
+    coefficients = [
+        load_c_values(S0, sigs, nus)
+        for sigs, nus in sigs_nus_compiled
+    ]
+
+    tail_sigmas = np.asarray([
+        float(np.asarray(sigs, dtype=float)[-1])
+        for sigs, _ in sigs_nus_compiled
+    ])
+    min_sigmas = np.asarray([
+        np.min(np.asarray(sigs, dtype=float))
+        for sigs, _ in sigs_nus_compiled
+    ])
+    max_sigmas = np.asarray([
+        np.max(np.asarray(sigs, dtype=float))
+        for sigs, _ in sigs_nus_compiled
+    ])
+    tail_lambdas = 1.0 / tail_sigmas
+    d = np.asarray([
+        V_K_prime(
+            S0, sigs, nus, *c_vals, np.asarray([0.0]), type="V"
+        )[0]
+        for (sigs, nus), c_vals in zip(sigs_nus_compiled, coefficients)
+    ])
+    c_at_B0 = np.asarray([
+        V_K(
+            S0, sigs, nus, *c_vals, np.asarray([B0]), type="C"
+        )[0]
+        for (sigs, nus), c_vals in zip(sigs_nus_compiled, coefficients)
+    ])
+
+    if (
+        not np.all(np.isfinite(d))
+        or not np.all(np.isfinite(c_at_B0))
+        or np.any(d <= 0.0)
+        or np.any(c_at_B0 <= 0.0)
+        or np.any(min_sigmas <= 0.0)
+        or np.any(tail_sigmas <= 0.0)
+    ):
+        invalid = np.full(maturity_count - 1, np.nan)
+        return invalid, invalid.copy(), invalid.copy()
+
+    L = np.maximum(min_sigmas[:-1] ** -2, min_sigmas[1:] ** -2) * dT
+    M = np.empty(maturity_count, dtype=float)
+    M[0] = L[0] / 2.0
+    M[-1] = L[-1] / 2.0
+    if maturity_count > 2:
+        M[1:-1] = (
+            2.0 * np.maximum(L[:-1], L[1:])
+            + (10.0 / 3.0) * (L[:-1] + L[1:])
+        )
+    Q = M * max_sigmas**2 * np.maximum(1.0 / d, B0 / c_at_B0)
+
+    # Finite-region bounds: Qj, plus the endpoint bounds from equation (20).
+    finite_B_minus = Q.copy()
+    finite_B_plus = Q.copy()
+    finite_B_minus[0] = max(Q[0], 1.0 / (2.0 * dT[0]))
+    finite_B_plus[-1] = max(Q[-1], 1.0 / (2.0 * dT[-1]))
+
+    # Tail-only bounds. Endpoint maturities have no additional U bound.
+    tail_B_minus = np.zeros(maturity_count, dtype=float)
+    tail_B_plus = np.zeros(maturity_count, dtype=float)
+    if maturity_count > 2:
+        for j in range(1, maturity_count - 1):
+            h_minus = dT[j - 1]
+            h_plus = dT[j]
+            delta_minus = tail_lambdas[j - 1] - tail_lambdas[j]
+            delta_plus = tail_lambdas[j] - tail_lambdas[j + 1]
+            q0 = c_at_B0[j - 1] / c_at_B0[j]
+            v0 = c_at_B0[j + 1] / c_at_B0[j]
+            eta = (
+                1.0 - q0 / h_minus
+                + (v0 - 1.0) / h_plus
+            )
+            if eta <= 0.0 or not np.isfinite(eta):
+                tail_B_minus[j] = np.nan
+                tail_B_plus[j] = np.nan
+                continue
+            D = (
+                2.0 * delta_minus * h_minus
+                + delta_plus**2 / h_minus
+                + 2.0 * delta_plus**2 / h_plus
+            )
+            H = max(
+                (delta_minus + delta_plus) / h_minus,
+                delta_plus / h_plus,
+            )
+            U_plus = (
+                2.0 / h_minus
+                + delta_plus**2
+                + tail_lambdas[j] ** 2
+                * (1.0 / (2.0 * h_minus) + 2.0 / h_plus)
+            )
+            U_minus = (
+                2.0 * D * tail_lambdas[j]
+                + 1.0 / tail_lambdas[j] ** 2
+                * (
+                    2.0 * delta_minus**2 / h_minus
+                    + 4.0 * H**2 / eta
+                )
+            )
+            tail_B_minus[j] = U_minus
+            tail_B_plus[j] = U_plus
+
+    def degrees_from_bounds(B_minus, B_plus):
+        required = dT * np.maximum(B_minus[:-1], B_plus[1:])
+        if not np.all(np.isfinite(required)):
+            return np.full(maturity_count - 1, np.nan)
+        return np.floor(np.maximum(4.0, required)).astype(int) + 1
+
+    finite_N = degrees_from_bounds(finite_B_minus, finite_B_plus)
+    tail_N = degrees_from_bounds(tail_B_minus, tail_B_plus)
+    total_N = np.maximum(finite_N, tail_N)
+    return finite_N, tail_N, total_N
+
+
 def find_R1_R2(S0, sigs_nus_compiled, days_to_expiry, strikes):
     curve_data = evaluate_curves(S0, sigs_nus_compiled, np.asarray(strikes, dtype=float))
     R, m, _, _ = _interpolation_terms(curve_data, days_to_expiry)
@@ -262,13 +395,15 @@ def find_R1_R2(S0, sigs_nus_compiled, days_to_expiry, strikes):
 
 def get_surface(S0, sigs_nus_compiled, days_to_expiry, strikes, times,
                 *, return_prices=False, return_local_vol=False,
+                return_linear_local_vol=False,
                 chunk_rows=128, use_optimized_N=True):
-    """Return (times, strikes) prices, optionally with calibrated maturity prices.
+    """Return prices and optional nonlinear/linear Dupire local volatility.
 
     If requested, local volatility is computed from Dupire's formula using the
     same interpolation terms as the call-price surface. ``use_optimized_N``
     selects between interval-wise scalar optimization and the original
-    sampled-strike estimate of the interpolation exponents.
+    sampled-strike estimate of the interpolation exponents. The optional
+    linear local volatility uses linear-in-time ``C_T`` and ``C_KK``.
     """
     strikes = np.asarray(strikes, dtype=float)
     times = np.asarray(times, dtype=float)
@@ -281,21 +416,38 @@ def get_surface(S0, sigs_nus_compiled, days_to_expiry, strikes, times,
         curve_data, days_to_expiry, return_auxiliary=True
     )
     if use_optimized_N:
-        N = _optimized_interpolation_N(
+        optimized_N = _optimized_interpolation_N(
             S0,
             sigs_nus_compiled,
             days_to_expiry,
         )
     else:
         bounds = np.maximum(-R[:-1].min(axis=1), R[1:].max(axis=1)) * dT
-        N = np.maximum(bounds, 4).astype(int) + 1
-    print(N)
+        optimized_N = np.maximum(bounds, 4).astype(int) + 1
+    # Temporarily disabled PDF-derived N-safe bounds.  Re-enable when the
+    # finite-strike and infinite-tail safety bounds are ready to be used.
+    # pdf_finite_N, pdf_tail_N, pdf_safe_N = _pdf_safe_degree_bound(
+    #     S0, sigs_nus_compiled, days_to_expiry
+    # )
+    # if not np.all(np.isfinite(pdf_tail_N)):
+    #     raise ValueError(
+    #         "The PDF infinite-tail degree bound could not be computed; "
+    #         "check positive tail sigmas, call values, and adjacent tail spreads."
+    #     )
+    # N = np.maximum(optimized_N, pdf_tail_N.astype(int))
+    N = optimized_N
+    print(f"Optimized interpolation N (original): {optimized_N}")
+    # print(f"PDF finite-strike N_safe (diagnostic only): {pdf_finite_N}")
+    # print(f"PDF infinite-tail N_safe (used): {pdf_tail_N}")
+    # print(f"PDF combined N_safe (diagnostic only): {pdf_safe_N}")
+    print(f"Final interpolation N (used): {N}")
     I = np.clip(np.searchsorted(days_to_expiry, times, side="left") - 1,
                 0, len(days_to_expiry) - 2)
     u = (times - days_to_expiry[I]) / dT[I]
     result = np.empty((len(times), len(calculation_strikes)))
-    local_vol = (
-        np.empty_like(result) if return_local_vol else None
+    local_vol = np.empty_like(result) if return_local_vol else None
+    linear_local_vol = (
+        np.empty_like(result) if return_linear_local_vol else None
     )
     for start in range(0, len(times), chunk_rows):
         stop = min(start + chunk_rows, len(times))
@@ -311,7 +463,7 @@ def get_surface(S0, sigs_nus_compiled, days_to_expiry, strikes, times,
             + (A_i - m_i1) * weight**exponent * (1 - weight)
         )
 
-        if return_local_vol:
+        if return_local_vol or return_linear_local_vol:
             time_derivative = (
                 A_i
                 + (m_i - A_i)
@@ -336,28 +488,63 @@ def get_surface(S0, sigs_nus_compiled, days_to_expiry, strikes, times,
                     2 * time_derivative
                     / (calculation_strikes[None, :]**2 * strike_curvature)
                 )
-            local_vol[start:stop] = np.where(
-                local_variance >= 0,
-                np.sqrt(local_variance),
-                np.nan,
+            if return_local_vol:
+                local_vol[start:stop] = np.where(
+                    local_variance >= 0, np.sqrt(local_variance), np.nan
+                )
+
+            if return_linear_local_vol:
+                linear_time_derivative = A_i
+                linear_strike_curvature = (
+                    (1 - weight) * second_derivatives[intervals]
+                    + weight * second_derivatives[intervals + 1]
+                )
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    linear_local_variance = (
+                        2 * linear_time_derivative
+                        / (
+                            calculation_strikes[None, :]**2
+                            * linear_strike_curvature
+                        )
+                    )
+                linear_local_vol[start:stop] = np.where(
+                    linear_local_variance >= 0,
+                    np.sqrt(linear_local_variance),
+                    np.nan,
+                )
+
+    if return_local_vol or return_linear_local_vol:
+        if return_local_vol:
+            finite_count = np.count_nonzero(np.isfinite(local_vol))
+            nan_count = np.count_nonzero(np.isnan(local_vol))
+            inf_count = np.count_nonzero(np.isinf(local_vol))
+            print(
+                "Local volatility diagnostics: "
+                f"{finite_count}/{local_vol.size} finite, "
+                f"{nan_count} NaN, {inf_count} infinite"
+            )
+        if return_linear_local_vol:
+            finite_count = np.count_nonzero(np.isfinite(linear_local_vol))
+            nan_count = np.count_nonzero(np.isnan(linear_local_vol))
+            inf_count = np.count_nonzero(np.isinf(linear_local_vol))
+            print(
+                "Linear-interpolation local volatility diagnostics: "
+                f"{finite_count}/{linear_local_vol.size} finite, "
+                f"{nan_count} NaN, {inf_count} infinite"
             )
 
-    if return_local_vol:
-        finite_count = np.count_nonzero(np.isfinite(local_vol))
-        nan_count = np.count_nonzero(np.isnan(local_vol))
-        inf_count = np.count_nonzero(np.isinf(local_vol))
-        print(
-            "Local volatility diagnostics: "
-            f"{finite_count}/{local_vol.size} finite, "
-            f"{nan_count} NaN, {inf_count} infinite"
-        )
-
+    if return_prices and return_local_vol and return_linear_local_vol:
+        return result, prices, local_vol, linear_local_vol
     if return_prices and return_local_vol:
         return result, prices, local_vol
+    if return_prices and return_linear_local_vol:
+        return result, prices, linear_local_vol
     if return_prices:
         return result, prices
     if return_local_vol:
         return result, local_vol
+    if return_linear_local_vol:
+        return result, linear_local_vol
     return result
 
 
@@ -662,6 +849,7 @@ def _plotly_surface(strikes, times, values, title, zlabel, cmap="RdYlGn_r",
 
 def plot_surface_results(S0, curves, days_to_expiry, strikes, times, surface,
                          maturity_prices=None, local_vol=None,
+                         linear_local_vol=None,
                          title_suffix="", show=True, plot_full_grid=False,
                          num_strikes_sampled=300, num_times_sampled=300,
                          show_one_at_a_time=True, mesh_density=1,
@@ -704,7 +892,9 @@ def plot_surface_results(S0, curves, days_to_expiry, strikes, times, surface,
     plot_strikes = strikes[strike_indices]
     plot_times = times[time_indices]
     plot_surface = surface[np.ix_(time_indices, strike_indices)]
-    has_local_vol_figures = local_vol is not None
+    has_local_vol_figures = (
+        local_vol is not None or linear_local_vol is not None
+    )
 
     fig = _plotly_surface(
         plot_strikes,
@@ -743,7 +933,9 @@ def plot_surface_results(S0, curves, days_to_expiry, strikes, times, surface,
 
     local_vol_fig = None
     local_vol_log_fig = None
-    if local_vol is not None:
+    linear_local_vol_fig = None
+    linear_local_vol_log_fig = None
+    if has_local_vol_figures:
         html_output_dir = Path(html_output_dir).resolve()
         if plot_full_grid:
             linear_strike_indices = strike_indices
@@ -762,54 +954,64 @@ def plot_surface_results(S0, curves, days_to_expiry, strikes, times, surface,
             )
             linear_strike_indices = eligible_strike_indices[sampled_positions]
         linear_strikes = strikes[linear_strike_indices]
-        linear_local_vol = local_vol[
-            np.ix_(time_indices, linear_strike_indices)
-        ]
-        if linear_local_vol.shape != (
-            len(plot_times), len(linear_strikes)
-        ):
-            raise ValueError(
-                "local_vol must have shape (time, strike); "
-                f"got {linear_local_vol.shape}"
+        def plot_local_vol_pair(values, title_prefix, html_prefix):
+            if values is None:
+                return None, None
+            nonlog_values = values[
+                np.ix_(time_indices, linear_strike_indices)
+            ]
+            if nonlog_values.shape != (
+                len(plot_times), len(linear_strikes)
+            ):
+                raise ValueError(
+                    "local_vol arrays must have shape (time, strike); "
+                    f"got {nonlog_values.shape}"
+                )
+            nonlog_fig = _plotly_surface(
+                linear_strikes,
+                plot_times,
+                nonlog_values,
+                f"{title_prefix}{title_suffix}",
+                "Local volatility",
+                cmap="RdYlGn_r",
+                show=show,
+                show_one_at_a_time=show_one_at_a_time,
+                mesh_density=mesh_density,
+                html_path=html_output_dir / f"{html_prefix}.html",
             )
-        local_vol_fig = _plotly_surface(
-            linear_strikes,
-            plot_times,
-            linear_local_vol,
-            f"Dupire local volatility{title_suffix}",
-            "Local volatility",
-            cmap="RdYlGn_r",
-            show=show,
-            show_one_at_a_time=show_one_at_a_time,
-            mesh_density=mesh_density,
-            html_path=html_output_dir / "local_volatility.html",
-        )
-        del linear_local_vol
 
-        plot_local_vol = local_vol[np.ix_(time_indices, strike_indices)]
-        positive_local_vol = np.where(
-            plot_local_vol > 0, plot_local_vol, np.nan
-        )
-        finite_positive = positive_local_vol[np.isfinite(positive_local_vol)]
-        if finite_positive.size == 0:
-            raise ValueError(
-                "Cannot create a logarithmic local-volatility plot: "
-                "there are no finite positive local-volatility values."
+            log_values = values[np.ix_(time_indices, strike_indices)]
+            positive_values = np.where(log_values > 0, log_values, np.nan)
+            if not np.any(np.isfinite(positive_values)):
+                raise ValueError(
+                    f"Cannot create a logarithmic {title_prefix.lower()} plot: "
+                    "there are no finite positive local-volatility values."
+                )
+            log_fig = _plotly_surface(
+                plot_strikes,
+                plot_times,
+                positive_values,
+                f"{title_prefix} (log){title_suffix}",
+                "Local volatility",
+                cmap="RdYlGn_r",
+                log_z=True,
+                show=show,
+                show_one_at_a_time=show_one_at_a_time,
+                mesh_density=mesh_density,
+                html_path=html_output_dir / f"{html_prefix}_log.html",
             )
-        local_vol_log_fig = _plotly_surface(
-            plot_strikes,
-            plot_times,
-            positive_local_vol,
-            f"Dupire local volatility (log){title_suffix}",
-            "Local volatility",
-            cmap="RdYlGn_r",
-            log_z=True,
-            show=show,
-            show_one_at_a_time=show_one_at_a_time,
-            mesh_density=mesh_density,
-            html_path=html_output_dir / "local_volatility_log.html",
+            return nonlog_fig, log_fig
+
+        local_vol_fig, local_vol_log_fig = plot_local_vol_pair(
+            local_vol,
+            "Dupire local volatility",
+            "local_volatility",
         )
-        del plot_local_vol, positive_local_vol, finite_positive
+        linear_local_vol_fig, linear_local_vol_log_fig = plot_local_vol_pair(
+            linear_local_vol,
+            "Dupire local volatility (linear interpolation)",
+            "local_volatility_linear",
+        )
     heat_fig, slice_fig = plot_interpolation_diagnostics(
         S0, curves, days_to_expiry, plot_strikes, plot_times, plot_surface,
         prices=None if maturity_prices is None else maturity_prices[:, strike_indices],
@@ -831,6 +1033,8 @@ def plot_surface_results(S0, curves, days_to_expiry, strikes, times, surface,
             derivative_figures[1],
             local_vol_fig,
             local_vol_log_fig,
+            linear_local_vol_fig,
+            linear_local_vol_log_fig,
         )
     return fig, heat_fig, slice_fig, derivative_figures[0], derivative_figures[1]
 
@@ -860,10 +1064,15 @@ if __name__ == "__main__":
             for curve in json.loads(row["sigs_nus_compiled"])
         ]
         S0 = float(row["spot"])
-        Kbar = float(sigs_nus_final[0][1][-1])
-        strikes = np.linspace(1, Kbar - 1, 10000)
+        Kbar = max(float(nus[-1]) for _, nus in sigs_nus_final)
+        strikes = np.linspace(1, Kbar + 500.0, 10000)
         times = np.linspace(days_to_expiry[0], days_to_expiry[-1], 10000)
-        surface, maturity_prices, local_vol = get_surface(
+        (
+            surface,
+            maturity_prices,
+            local_vol,
+            linear_local_vol,
+        ) = get_surface(
             S0,
             sigs_nus_final,
             days_to_expiry,
@@ -871,6 +1080,7 @@ if __name__ == "__main__":
             times,
             return_prices=True,
             return_local_vol=True,
+            return_linear_local_vol=True,
             use_optimized_N=False
         )
         counts = check_surface(surface, strikes, times)
@@ -893,7 +1103,8 @@ if __name__ == "__main__":
             surface,
             maturity_prices,
             local_vol,
+            linear_local_vol,
             title_suffix=f" · {target_date:%Y-%m-%d} · row {index}",
         )
         # Release the full grid before allocating the next row's surface.
-        del surface, maturity_prices, local_vol
+        del surface, maturity_prices, local_vol, linear_local_vol

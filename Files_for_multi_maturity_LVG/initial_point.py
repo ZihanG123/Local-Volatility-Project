@@ -5,7 +5,6 @@ from scipy.sparse import lil_matrix
 def construct_constraint_matrix(S0, K_array, bid_ask_compiled):
     M = K_array.shape[0]
     N = K_array.shape[1]
-    L = 0.0
     total_vars = M * N
 
     market_rows = []
@@ -35,12 +34,12 @@ def construct_constraint_matrix(S0, K_array, bid_ask_compiled):
         smooth_rows.append(({offset: -1.0}, K[0] - S0))
 
         coeffs = {
-            offset: 1.0 / (K[0] - L) + 1.0 / dK[0],
+            offset: 1.0 / K[0] + 1.0 / dK[0],
             offset + 1: -1.0 / dK[0],
         }
-        smooth_rows.append((coeffs, (S0 - L) / (K[0] - L)))
+        smooth_rows.append((coeffs, (S0) / (K[0])))
 
-        smooth_rows.append(({offset: 1.0}, S0 - L))
+        smooth_rows.append(({offset: 1.0}, S0))
 
         market_data = bid_ask_compiled[m]
         indices = np.searchsorted(K, market_data[:, 0])
@@ -72,9 +71,9 @@ def construct_constraint_matrix(S0, K_array, bid_ask_compiled):
                 if n == 0:
                     coeffs = {
                         m * N + n: 1.0,
-                        (m + 1) * N + n: Kdiff / (K_next[0] - L) - 1.0,
+                        (m + 1) * N + n: Kdiff / (K_next[0]) - 1.0,
                     }
-                    b = (S0 - L) * Kdiff / (K_next[0] - L)
+                    b = (S0) * Kdiff / (K_next[0])
                 else:
                     coeffs = {
                         m * N + n: 1.0,

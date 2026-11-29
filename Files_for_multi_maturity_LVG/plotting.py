@@ -36,14 +36,28 @@ def scatter_initial_points(K_array, initial_points, ax=None):
 
 def plot_V_K(S0, sigs, nus, left_bound = 0, right_bound = np.inf, ax=None, label=None, color=None):
     c_v1, c_v2 = load_c_values(S0, sigs, nus)
-    K_vals = np.linspace(max(left_bound, nus[0]), min(right_bound, nus[-1]), 1000)
+    K_vals = np.linspace(left_bound, right_bound, 1000)
     V_vals = V_K(S0, sigs, nus, c_v1, c_v2, K_vals, type="C")
+    finite_values = V_vals[np.isfinite(V_vals)]
+    if finite_values.size and np.max(np.abs(finite_values)) > 1e6:
+        worst_index = np.nanargmax(np.abs(V_vals))
+        print(
+            "Large value detected while plotting V(K): "
+            f"K={K_vals[worst_index]:.8g}, "
+            f"C={V_vals[worst_index]:.8g}, "
+            f"min_sigma={np.min(sigs):.8g}, "
+            f"max_sigma={np.max(sigs):.8g}, "
+            f"min_nu_spacing={np.min(np.diff(nus)):.8g}"
+        )
     created_figure = ax is None
     if ax is None:
         _, ax = plt.subplots(figsize=(20, 8))
-    ax.plot(
-        K_vals, V_vals, label=str(label),
+    ax.scatter(
+        K_vals,
+        V_vals,
+        label=str(label),
         color=next_curve_color(ax) if color is None else color,
+        s=8,
     )
     ax.set_xlabel("K")
     ax.set_ylabel("V(K)")
@@ -60,7 +74,9 @@ def plot_sigs(S0, sigs, nus, ax=None, label=None, color=None):
     if color is None:
         color = next_curve_color(ax)
     first = True
-    for i in range(len(sigs)):
+    # sigs describes intervals: there are len(nus)-1 finite intervals and one
+    # final right-tail sigma.  Plot the tail only up to the last knot.
+    for i in range(min(len(sigs), len(nus) - 1)):
         if 250 < nus[i]:
             if first:
                 ax.plot(
@@ -78,7 +94,7 @@ def plot_sigs(S0, sigs, nus, ax=None, label=None, color=None):
                     lw=0.5,
                     color=color,
                 )
-            if i != len(sigs) - 1:
+            if i != len(nus) - 2:
                 ax.plot(
                     [np.log(nus[i + 1] / S0), np.log(nus[i + 1] / S0)],
                     [sigs[i], sigs[i + 1]],
