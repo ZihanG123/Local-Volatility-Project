@@ -1,4 +1,3 @@
-import argparse
 import json
 from pathlib import Path
 
@@ -358,25 +357,11 @@ def plot_optimization_results(optimization_results, index=0, sample_count=20, se
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Plot optimization results.")
-    parser.add_argument(
-        "index",
-        nargs="?",
-        type=int,
-        default=0,
-        help="Row index used for the initial/final sigma-nu plots (default: 0).",
-    )
-    parser.add_argument("--seed", type=int, default=None, help="Seed for reproducible date sampling.")
-    parser.add_argument("--sample-count", type=int, default=20, help="Total gap dates, including any chosen index (default: 20).")
-    parser.add_argument("--gap-index", type=int, default=0,
-                        help="Include this zero-based row first; remaining gap dates are random.")
-    args = parser.parse_args()
-
     plot_optimization_results(
         Path(__file__).with_name("optimization_results.csv"),
-        index=args.index,
-        sample_count=args.sample_count,
-        seed=args.seed,
-        gap_index=args.gap_index,
+        index=0,          # Row for the sigma–nu plots
+        sample_count=20,  # Total number of maturity-gap dates
+        seed=None,        # Set an integer for repeatable sampling
+        gap_index=0,      # First gap row, or None for all random dates
     )
     plt.show()

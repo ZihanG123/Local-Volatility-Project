@@ -675,3 +675,46 @@ def V_K_double_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
 
     return values
 
+
+def find_min_C2K(S0, sigs_nus_compiled):
+    minima = []
+    for sigs, nus in sigs_nus_compiled:
+        sigs = np.asarray(sigs, dtype=float)
+        nus = np.asarray(nus, dtype=float)
+        c_v1, c_v2 = load_c_values(S0, sigs, nus)
+        curvature = V_K_double_prime(
+            S0, sigs, nus, c_v1, c_v2, nus, type="V"
+        )
+        minima.append(np.nanmin(curvature))
+
+    return np.asarray(minima, dtype=float)
+
+
+def evaluate_curves(S0, curves, strikes, coefficients=None):
+    """Evaluate each maturity once; arrays have shape (maturities, strikes)."""
+    if coefficients is None:
+        coefficients = [
+            load_c_values(S0, sigs, nus) for sigs, nus in curves
+        ]
+    if len(coefficients) != len(curves):
+        raise ValueError("coefficients and curves must have equal lengths")
+
+    prices, first_derivatives, second_derivatives = [], [], []
+    for (sigs, nus), curve_coefficients in zip(curves, coefficients):
+        price = V_K(
+            S0, sigs, nus, *curve_coefficients, strikes, type="C"
+        )
+        prices.append(price)
+        first_derivatives.append(
+            V_K_prime(
+                S0, sigs, nus, *curve_coefficients, strikes, type="C"
+            )
+        )
+        second_derivatives.append(
+            V_K_double_prime(
+                S0, sigs, nus, *curve_coefficients, strikes, type="C"
+            )
+        )
+    return tuple(np.asarray(values) for values in
+                 (prices, first_derivatives, second_derivatives))
+
