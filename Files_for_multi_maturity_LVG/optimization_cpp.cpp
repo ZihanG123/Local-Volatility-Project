@@ -241,10 +241,8 @@ Vector evaluate(const Curve& curve, double S0, const Vector& strikes,
                 bool call_value, bool derivative, double alpha, double s) {
     const double Kmin = curve.nus.front();
     const double Kbar = curve.nus.back();
-    const Vector boundary_strikes{Kmin, Kbar};
-    const Vector boundary_values = evaluate_interior(
-        curve, S0, boundary_strikes, false
-    );
+    // The terminal pair stores the tail value, not interior coefficients.
+    const std::array<double, 2> boundary_values{curve.c1.front()[0], curve.c2.back()[0]};
 
     Vector values(strikes.size(), 0.0);
     Vector interior_strikes;
@@ -252,7 +250,7 @@ Vector evaluate(const Curve& curve, double S0, const Vector& strikes,
     interior_strikes.reserve(strikes.size());
     interior_indices.reserve(strikes.size());
     for (size_t i = 0; i < strikes.size(); ++i) {
-        if (strikes[i] >= Kmin && strikes[i] <= Kbar) {
+        if (strikes[i] >= Kmin && strikes[i] < Kbar) {
             interior_strikes.push_back(strikes[i]);
             interior_indices.push_back(i);
         }
@@ -286,7 +284,7 @@ Vector evaluate(const Curve& curve, double S0, const Vector& strikes,
                 values[i] = strike == 0.0 ? 0.0 : scaled;
                 if (call_value) values[i] += S0 - strike;
             }
-        } else if (strike > Kbar) {
+        } else if (strike >= Kbar) {
             const double z = std::log(strike / Kbar);
             const double sigma = curve.sigs.back();
             const double H = shifted_log_weibull_exponent(z, sigma, alpha, s);

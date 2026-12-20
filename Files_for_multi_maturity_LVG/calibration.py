@@ -497,7 +497,7 @@ def V_K(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
     """Evaluate V or C, including the shifted log-Weibull tails.
 
     ``sigs[0]`` controls the left tail below ``Kmin=nus[0]`` and
-    ``sigs[-1]`` controls the right tail above ``Kbar=nus[-1]``.
+    ``sigs[-1]`` controls the right tail at and above ``Kbar=nus[-1]``.
     """
     strikes = np.asarray(strikes, dtype=float)
     if np.any(strikes < 0):
@@ -505,7 +505,7 @@ def V_K(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
 
     Kmin, Kbar = nus[0], nus[-1]
     values = np.empty(strikes.shape, dtype=float)
-    interior = (strikes >= Kmin) & (strikes <= Kbar)
+    interior = (strikes >= Kmin) & (strikes < Kbar)
     if np.any(interior):
         values[interior], _ = _interior_V_and_prime(
             S0, sigs, nus, c_v1, c_v2, strikes[interior]
@@ -515,10 +515,7 @@ def V_K(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
 
     # The tail is attached to the call value at Kmin/Kbar.  V is the put
     # value on the left and the call value on the right.
-    boundary = np.array([Kmin, Kbar], dtype=float)
-    boundary_V, _ = _interior_V_and_prime(
-        S0, sigs, nus, c_v1, c_v2, boundary
-    )
+    boundary_V = (c_v1[0, 0], c_v2[-1, 0])
     c_right = boundary_V[1]
 
     left_tail = strikes < Kmin
@@ -535,7 +532,7 @@ def V_K(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
         if type == "C":
             values[left_tail] += S0 - K
 
-    right_tail = strikes > Kbar
+    right_tail = strikes >= Kbar
     if np.any(right_tail):
         K = strikes[right_tail]
         z = np.log(K) - np.log(Kbar)
@@ -554,7 +551,7 @@ def V_K_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
 
     Kmin, Kbar = nus[0], nus[-1]
     values = np.empty(strikes.shape, dtype=float)
-    interior = (strikes >= Kmin) & (strikes <= Kbar)
+    interior = (strikes >= Kmin) & (strikes < Kbar)
     if np.any(interior):
         _, values[interior] = _interior_V_and_prime(
             S0, sigs, nus, c_v1, c_v2, strikes[interior]
@@ -562,10 +559,7 @@ def V_K_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
         if type == "C":
             values[interior & (strikes < S0)] -= 1
 
-    boundary = np.array([Kmin, Kbar], dtype=float)
-    boundary_V, _ = _interior_V_and_prime(
-        S0, sigs, nus, c_v1, c_v2, boundary
-    )
+    boundary_V = (c_v1[0, 0], c_v2[-1, 0])
     c_right = boundary_V[1]
 
     left_tail = strikes < Kmin
@@ -582,7 +576,7 @@ def V_K_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
         if type == "C":
             values[left_tail] -= 1
 
-    right_tail = strikes > Kbar
+    right_tail = strikes >= Kbar
     if np.any(right_tail):
         K = strikes[right_tail]
         H, H_prime = _shifted_log_weibull_terms(
@@ -608,7 +602,7 @@ def V_K_double_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
 
     Kmin, Kbar = nus[0], nus[-1]
     values = np.empty(strikes.shape, dtype=float)
-    interior = (strikes >= Kmin) & (strikes <= Kbar)
+    interior = (strikes >= Kmin) & (strikes < Kbar)
 
     if np.any(interior):
         interior_strikes = strikes[interior]
@@ -638,10 +632,7 @@ def V_K_double_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
 
         values[interior] = interior_values / interval_sigmas**2
 
-    boundary = np.array([Kmin, Kbar], dtype=float)
-    boundary_V, _ = _interior_V_and_prime(
-        S0, sigs, nus, c_v1, c_v2, boundary
-    )
+    boundary_V = (c_v1[0, 0], c_v2[-1, 0])
     c_right = boundary_V[1]
     left_tail = strikes < Kmin
     if np.any(left_tail):
@@ -659,7 +650,7 @@ def V_K_double_prime(S0, sigs, nus, c_v1, c_v2, strikes, type="V"):
             )
         values[left_tail] = np.where(K == 0, 0.0, values[left_tail])
 
-    right_tail = strikes > Kbar
+    right_tail = strikes >= Kbar
     if np.any(right_tail):
         K = strikes[right_tail]
         z = np.log(K / Kbar)

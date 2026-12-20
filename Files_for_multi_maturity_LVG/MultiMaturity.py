@@ -152,180 +152,180 @@ def test_date_index(index, dataframe):
 
     # Plot all calibrated call curves together, with the market bid/ask bands
     # overlaid as red asymmetric error bars.
-    combined_fig, combined_ax = plt.subplots(figsize=(14, 8))
-    curve_colors = maturity_colors(len(sigs_nus_compiled))
-    right_plot_bound = max(float(nus[-1]) for _, nus in sigs_nus_compiled) + 500.0
-    for maturity, ((sigs, nus), exdate, bid_ask) in enumerate(
-        zip(sigs_nus_compiled, exdates, bid_ask_compiled)
-    ):
-        combined_ax.scatter(
-            K_array[maturity],
-            initial_point[maturity],
-            color=curve_colors[maturity],
-            marker="x",
-            s=28,
-            linewidths=1.0,
-            alpha=0.85,
-            label=(
-                "Initial points"
-                if maturity == 0
-                else "_nolegend_"
-            ),
-        )
-        plot_V_K(
-            S0,
-            sigs,
-            nus,
-            left_bound=1,
-            right_bound=right_plot_bound,
-            ax=combined_ax,
-            label=f"{exdate} (maturity {maturity + 1})",
-            color=curve_colors[maturity],
-        )
-        market_strikes = bid_ask[:, 0]
-        bid_prices = bid_ask[:, 1]
-        ask_prices = bid_ask[:, 2]
-        market_mid = 0.5 * (bid_prices + ask_prices)
-        initial_market_values = np.interp(
-            market_strikes,
-            K_array[maturity],
-            initial_point[maturity],
-        )
-        initial_violations = (
-            (initial_market_values < bid_prices)
-            | (initial_market_values > ask_prices)
-        )
-        c_vals1, c_vals2 = load_c_values(S0, sigs, nus)
-        calibrated_market_values = V_K(
-            S0,
-            sigs,
-            nus,
-            c_vals1,
-            c_vals2,
-            market_strikes,
-            type="C",
-        )
-        calibrated_initial_values = V_K(
-            S0,
-            sigs,
-            nus,
-            c_vals1,
-            c_vals2,
-            K_array[maturity],
-            type="C",
-        )
-        shared_initial_indices = []
-        shared_nu_indices = []
-        for initial_index, strike in enumerate(K_array[maturity]):
-            matching_nus = np.flatnonzero(np.isclose(nus, strike, rtol=0.0, atol=1e-10))
-            if matching_nus.size:
-                shared_initial_indices.append(initial_index)
-                shared_nu_indices.append(int(matching_nus[0]))
+    # combined_fig, combined_ax = plt.subplots(figsize=(14, 8))
+    # curve_colors = maturity_colors(len(sigs_nus_compiled))
+    # right_plot_bound = max(float(nus[-1]) for _, nus in sigs_nus_compiled) + 500.0
+    # for maturity, ((sigs, nus), exdate, bid_ask) in enumerate(
+    #     zip(sigs_nus_compiled, exdates, bid_ask_compiled)
+    # ):
+    #     combined_ax.scatter(
+    #         K_array[maturity],
+    #         initial_point[maturity],
+    #         color=curve_colors[maturity],
+    #         marker="x",
+    #         s=28,
+    #         linewidths=1.0,
+    #         alpha=0.85,
+    #         label=(
+    #             "Initial points"
+    #             if maturity == 0
+    #             else "_nolegend_"
+    #         ),
+    #     )
+    #     plot_V_K(
+    #         S0,
+    #         sigs,
+    #         nus,
+    #         left_bound=1,
+    #         right_bound=right_plot_bound,
+    #         ax=combined_ax,
+    #         label=f"{exdate} (maturity {maturity + 1})",
+    #         color=curve_colors[maturity],
+    #     )
+    #     market_strikes = bid_ask[:, 0]
+    #     bid_prices = bid_ask[:, 1]
+    #     ask_prices = bid_ask[:, 2]
+    #     market_mid = 0.5 * (bid_prices + ask_prices)
+    #     initial_market_values = np.interp(
+    #         market_strikes,
+    #         K_array[maturity],
+    #         initial_point[maturity],
+    #     )
+    #     initial_violations = (
+    #         (initial_market_values < bid_prices)
+    #         | (initial_market_values > ask_prices)
+    #     )
+    #     c_vals1, c_vals2 = load_c_values(S0, sigs, nus)
+    #     calibrated_market_values = V_K(
+    #         S0,
+    #         sigs,
+    #         nus,
+    #         c_vals1,
+    #         c_vals2,
+    #         market_strikes,
+    #         type="C",
+    #     )
+    #     calibrated_initial_values = V_K(
+    #         S0,
+    #         sigs,
+    #         nus,
+    #         c_vals1,
+    #         c_vals2,
+    #         K_array[maturity],
+    #         type="C",
+    #     )
+    #     shared_initial_indices = []
+    #     shared_nu_indices = []
+    #     for initial_index, strike in enumerate(K_array[maturity]):
+    #         matching_nus = np.flatnonzero(np.isclose(nus, strike, rtol=0.0, atol=1e-10))
+    #         if matching_nus.size:
+    #             shared_initial_indices.append(initial_index)
+    #             shared_nu_indices.append(int(matching_nus[0]))
 
-        if shared_initial_indices:
-            split = int(np.searchsorted(nus, S0))
-            initial_time_values = (
-                initial_point[maturity, shared_initial_indices]
-                - np.maximum(S0 - K_array[maturity, shared_initial_indices], 0.0)
-            )
-            coefficient_time_values = []
-            for nu_index in shared_nu_indices:
-                if nu_index < split:
-                    # Left finite-interval pairs are anchored at their right
-                    # knot: c_vals1[j] is anchored at nus[j] for j >= 1.
-                    coefficient_index = nu_index
-                    coefficient_time_values.append(
-                        c_vals1[coefficient_index].sum()
-                    )
-                elif nu_index == split:
-                    coefficient_time_values.append(c_vals1[-1].sum())
-                else:
-                    coefficient_time_values.append(
-                        c_vals2[nu_index - split].sum()
-                    )
-            coefficient_time_values = np.asarray(coefficient_time_values)
-            shared_time_error = np.abs(
-                coefficient_time_values - initial_time_values
-            )
-            print(
-                f"Maturity {maturity + 1}: shared initial/nus points="
-                f"{len(shared_initial_indices)}, "
-                f"max initial-vs-c coefficient time-value error="
-                f"{np.nanmax(shared_time_error):.6e}"
-            )
-        initial_curve_error = np.abs(
-            calibrated_initial_values - initial_point[maturity]
-        )
-        print(
-            f"Maturity {maturity + 1}: max calibrated-vs-initial "
-            f"error on K_array = {np.nanmax(initial_curve_error):.6e}"
-        )
-        calibrated_violations = (
-            (calibrated_market_values < bid_prices)
-            | (calibrated_market_values > ask_prices)
-        )
-        combined_ax.errorbar(
-            market_strikes,
-            market_mid,
-            yerr=np.vstack((market_mid - bid_prices, ask_prices - market_mid)),
-            fmt="none",
-            ecolor="red",
-            elinewidth=1.0,
-            capsize=3,
-            alpha=0.8,
-            label="Market bid/ask" if maturity == 0 else "_nolegend_",
-        )
-        combined_ax.scatter(
-            K_array[maturity],
-            calibrated_initial_values,
-            color=curve_colors[maturity],
-            marker=".",
-            s=18,
-            alpha=0.65,
-            label="Calibrated values at initial strikes" if maturity == 0 else "_nolegend_",
-            zorder=4,
-        )
-        if np.any(initial_violations):
-            combined_ax.scatter(
-                market_strikes[initial_violations],
-                initial_market_values[initial_violations],
-                color="red",
-                marker="x",
-                s=65,
-                linewidths=1.8,
-                label=(
-                    "Initial-point violation"
-                    if maturity == 0
-                    else "_nolegend_"
-                ),
-                zorder=5,
-            )
-        if np.any(calibrated_violations):
-            combined_ax.scatter(
-                market_strikes[calibrated_violations],
-                calibrated_market_values[calibrated_violations],
-                facecolors="none",
-                edgecolors="red",
-                marker="o",
-                s=75,
-                linewidths=1.8,
-                label=(
-                    "Calibrated-curve violation"
-                    if maturity == 0
-                    else "_nolegend_"
-                ),
-                zorder=5,
-            )
-    combined_ax.set_title(
-        f"All calibrated call curves with market bid/ask constraints: {target_date}"
-    )
-    combined_ax.set_xlabel("K")
-    combined_ax.set_ylabel("C(K)")
-    combined_ax.grid(True)
-    combined_ax.legend()
-    combined_fig.tight_layout()
-    plt.show()
-    plt.close(combined_fig)
+    #     if shared_initial_indices:
+    #         split = int(np.searchsorted(nus, S0))
+    #         initial_time_values = (
+    #             initial_point[maturity, shared_initial_indices]
+    #             - np.maximum(S0 - K_array[maturity, shared_initial_indices], 0.0)
+    #         )
+    #         coefficient_time_values = []
+    #         for nu_index in shared_nu_indices:
+    #             if nu_index < split:
+    #                 # Left finite-interval pairs are anchored at their right
+    #                 # knot: c_vals1[j] is anchored at nus[j] for j >= 1.
+    #                 coefficient_index = nu_index
+    #                 coefficient_time_values.append(
+    #                     c_vals1[coefficient_index].sum()
+    #                 )
+    #             elif nu_index == split:
+    #                 coefficient_time_values.append(c_vals1[-1].sum())
+    #             else:
+    #                 coefficient_time_values.append(
+    #                     c_vals2[nu_index - split].sum()
+    #                 )
+    #         coefficient_time_values = np.asarray(coefficient_time_values)
+    #         shared_time_error = np.abs(
+    #             coefficient_time_values - initial_time_values
+    #         )
+    #         print(
+    #             f"Maturity {maturity + 1}: shared initial/nus points="
+    #             f"{len(shared_initial_indices)}, "
+    #             f"max initial-vs-c coefficient time-value error="
+    #             f"{np.nanmax(shared_time_error):.6e}"
+    #         )
+    #     initial_curve_error = np.abs(
+    #         calibrated_initial_values - initial_point[maturity]
+    #     )
+    #     print(
+    #         f"Maturity {maturity + 1}: max calibrated-vs-initial "
+    #         f"error on K_array = {np.nanmax(initial_curve_error):.6e}"
+    #     )
+    #     calibrated_violations = (
+    #         (calibrated_market_values < bid_prices)
+    #         | (calibrated_market_values > ask_prices)
+    #     )
+    #     combined_ax.errorbar(
+    #         market_strikes,
+    #         market_mid,
+    #         yerr=np.vstack((market_mid - bid_prices, ask_prices - market_mid)),
+    #         fmt="none",
+    #         ecolor="red",
+    #         elinewidth=1.0,
+    #         capsize=3,
+    #         alpha=0.8,
+    #         label="Market bid/ask" if maturity == 0 else "_nolegend_",
+    #     )
+    #     combined_ax.scatter(
+    #         K_array[maturity],
+    #         calibrated_initial_values,
+    #         color=curve_colors[maturity],
+    #         marker=".",
+    #         s=18,
+    #         alpha=0.65,
+    #         label="Calibrated values at initial strikes" if maturity == 0 else "_nolegend_",
+    #         zorder=4,
+    #     )
+    #     if np.any(initial_violations):
+    #         combined_ax.scatter(
+    #             market_strikes[initial_violations],
+    #             initial_market_values[initial_violations],
+    #             color="red",
+    #             marker="x",
+    #             s=65,
+    #             linewidths=1.8,
+    #             label=(
+    #                 "Initial-point violation"
+    #                 if maturity == 0
+    #                 else "_nolegend_"
+    #             ),
+    #             zorder=5,
+    #         )
+    #     if np.any(calibrated_violations):
+    #         combined_ax.scatter(
+    #             market_strikes[calibrated_violations],
+    #             calibrated_market_values[calibrated_violations],
+    #             facecolors="none",
+    #             edgecolors="red",
+    #             marker="o",
+    #             s=75,
+    #             linewidths=1.8,
+    #             label=(
+    #                 "Calibrated-curve violation"
+    #                 if maturity == 0
+    #                 else "_nolegend_"
+    #             ),
+    #             zorder=5,
+    #         )
+    # combined_ax.set_title(
+    #     f"All calibrated call curves with market bid/ask constraints: {target_date}"
+    # )
+    # combined_ax.set_xlabel("K")
+    # combined_ax.set_ylabel("C(K)")
+    # combined_ax.grid(True)
+    # combined_ax.legend()
+    # combined_fig.tight_layout()
+    # plt.show()
+    # plt.close(combined_fig)
 
     # Optional one-at-a-time plot block retained for debugging individual
     # maturities.
@@ -483,7 +483,7 @@ if __name__ == "__main__":
     ensure_results_csv()
     dataframe = pd.read_csv("datasets/SPX_opt_2011_2012.csv")
     results = []
-    for i in [0]:
+    for i in range(len(dataframe["date"].unique())):
         try:
             result = test_date_index(i, dataframe)
         except ValueError as error:

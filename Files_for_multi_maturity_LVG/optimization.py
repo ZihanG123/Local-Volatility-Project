@@ -323,12 +323,117 @@ def prepare_curve_data(S0, sigs_nus_compiled, num_strikes):
     ]
     return c_vals_compiled, lower_bounds_compiled
 
+_MAX_GRID_STRIKES = 10_000
+
+
+def _grid_is_monotone(S0, sigs_nus_compiled, num_strikes, *, stage, diagnose):
+    c_vals_compiled, lower_bounds = prepare_curve_data(
+        S0, sigs_nus_compiled, num_strikes
+    )
+    monotonicity_results = [
+        check_monotonicity(
+            S0,
+            sigs_nus_compiled,
+            c_vals_compiled,
+            lower_bounds,
+            sigs,
+            nus,
+            c_vals,
+            index,
+            num_strikes=num_strikes,
+        )
+        for index, ((sigs, nus), c_vals) in enumerate(
+            zip(sigs_nus_compiled, c_vals_compiled)
+        )
+    ]
+    failed_maturities = [
+        index + 1
+        for index, (is_monotonic, _) in enumerate(monotonicity_results)
+        if not is_monotonic
+    ]
+    if failed_maturities and diagnose:
+        print(f"{stage} monotonicity diagnostics ({num_strikes} strikes):")
+        for index, ((sigs, nus), c_vals) in enumerate(
+            zip(sigs_nus_compiled, c_vals_compiled)
+        ):
+            candidate_lower_bound = lower_bounds[index]
+            checks = []
+            if index > 0:
+                previous_sigs, previous_nus = sigs_nus_compiled[index - 1]
+                previous_values = V_K(
+                    S0,
+                    previous_sigs,
+                    previous_nus,
+                    c_vals_compiled[index - 1][0],
+                    c_vals_compiled[index - 1][1],
+                    candidate_lower_bound[:, 0],
+                    type="C",
+                )
+                checks.append(
+                    (
+                        "previous curve vs current lower bound",
+                        candidate_lower_bound[:, 0],
+                        previous_values - candidate_lower_bound[:, 1],
+                    )
+                )
+            if index < len(sigs_nus_compiled) - 1:
+                next_lower_bound = lower_bounds[index + 1]
+                current_values = V_K(
+                    S0,
+                    sigs,
+                    nus,
+                    c_vals[0],
+                    c_vals[1],
+                    next_lower_bound[:, 0],
+                    type="C",
+                )
+                checks.append(
+                    (
+                        "current curve vs next lower bound",
+                        next_lower_bound[:, 0],
+                        current_values - next_lower_bound[:, 1],
+                    )
+                )
+            for description, strikes, violations in checks:
+                finite = np.isfinite(violations)
+                if not np.any(finite):
+                    print(
+                        f"  Maturity {index + 1}: {description}: "
+                        "no finite comparison values"
+                    )
+                    continue
+                finite_violations = violations[finite]
+                finite_strikes = strikes[finite]
+                worst_position = int(np.argmax(finite_violations))
+                print(
+                    f"  Maturity {index + 1}: {description}: "
+                    f"max difference={finite_violations[worst_position]:.6e} "
+                    f"at strike={finite_strikes[worst_position]:.6f}; "
+                    f"nonfinite={np.count_nonzero(~finite)}"
+                )
+        print(
+            f"{stage} monotonicity check failed for maturities: "
+            + ", ".join(map(str, failed_maturities))
+        )
+    return not failed_maturities
+
+
 def run_optimizer(
     S0,
     sigs_nus_compiled,
     bid_ask_compiled,
-    num_strikes=200,
 ):
+    """Use the first passing lower-bound grid for both CCD passes."""
+    num_strikes = 2
+    while not _grid_is_monotone(
+        S0, sigs_nus_compiled, num_strikes,
+        stage="Initial", diagnose=num_strikes == _MAX_GRID_STRIKES,
+    ):
+        if num_strikes == _MAX_GRID_STRIKES:
+            raise ValueError("Initial monotonicity check failed at 10000 strikes; skipping CCD")
+        num_strikes = min(2 * num_strikes, _MAX_GRID_STRIKES)
+    print(f"Initial monotonicity check passed: num_strikes={num_strikes}")
+
     initial_sigs_nus_compiled = [
         (np.array(sigs, copy=True), np.array(nus, copy=True))
         for sigs, nus in sigs_nus_compiled
@@ -368,102 +473,9 @@ def run_optimizer(
         num_strikes=num_strikes,
     )
 
-    final_check_num_strikes = 10000
-    c_vals_compiled, final_lower_bounds = prepare_curve_data(
-        S0, sigs_nus_compiled, final_check_num_strikes
+    _grid_is_monotone(
+        S0, sigs_nus_compiled, _MAX_GRID_STRIKES, stage="Final", diagnose=True,
     )
-    monotonicity_results = [
-        check_monotonicity(
-            S0,
-            sigs_nus_compiled,
-            c_vals_compiled,
-            final_lower_bounds,
-            sigs,
-            nus,
-            c_vals,
-            index,
-            num_strikes=final_check_num_strikes,
-        )
-        for index, ((sigs, nus), c_vals) in enumerate(
-            zip(sigs_nus_compiled, c_vals_compiled)
-        )
-    ]
-    failed_maturities = [
-        index + 1
-        for index, (is_monotonic, _) in enumerate(monotonicity_results)
-        if not is_monotonic
-    ]
-    if failed_maturities:
-        print("Final monotonicity diagnostics:")
-        for index, ((sigs, nus), c_vals) in enumerate(
-            zip(sigs_nus_compiled, c_vals_compiled)
-        ):
-            candidate_lower_bound = generate_lower_bound(
-                S0,
-                sigs,
-                nus,
-                c_vals[0],
-                c_vals[1],
-                num_strikes=final_check_num_strikes,
-            )
-            checks = []
-            if index > 0:
-                previous_sigs, previous_nus = sigs_nus_compiled[index - 1]
-                previous_values = V_K(
-                    S0,
-                    previous_sigs,
-                    previous_nus,
-                    c_vals_compiled[index - 1][0],
-                    c_vals_compiled[index - 1][1],
-                    candidate_lower_bound[:, 0],
-                    type="C",
-                )
-                checks.append(
-                    (
-                        "previous curve vs current lower bound",
-                        candidate_lower_bound[:, 0],
-                        previous_values - candidate_lower_bound[:, 1],
-                    )
-                )
-            if index < len(sigs_nus_compiled) - 1:
-                next_lower_bound = final_lower_bounds[index + 1]
-                current_values = V_K(
-                    S0,
-                    sigs,
-                    nus,
-                    c_vals[0],
-                    c_vals[1],
-                    next_lower_bound[:, 0],
-                    type="C",
-                )
-                checks.append(
-                    (
-                        "current curve vs next lower bound",
-                        next_lower_bound[:, 0],
-                        current_values - next_lower_bound[:, 1],
-                    )
-                )
-            for description, strikes, violations in checks:
-                finite = np.isfinite(violations)
-                if not np.any(finite):
-                    print(
-                        f"  Maturity {index + 1}: {description}: "
-                        "no finite comparison values"
-                    )
-                    continue
-                finite_violations = violations[finite]
-                finite_strikes = strikes[finite]
-                worst_position = int(np.argmax(finite_violations))
-                print(
-                    f"  Maturity {index + 1}: {description}: "
-                    f"max difference={finite_violations[worst_position]:.6e} "
-                    f"at strike={finite_strikes[worst_position]:.6f}; "
-                    f"nonfinite={np.count_nonzero(~finite)}"
-                )
-        print(
-            "Final monotonicity check failed for maturities: "
-            + ", ".join(map(str, failed_maturities))
-        )
     final_objectives = np.array([objective(sigs, nus) for sigs, nus in sigs_nus_compiled])
     return (
         initial_objectives,
